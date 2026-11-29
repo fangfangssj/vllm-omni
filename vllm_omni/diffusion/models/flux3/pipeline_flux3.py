@@ -86,6 +86,21 @@ _F3_DEFAULT_IMAGE_ROPE_SCALE = 0.5
 _F3_DEFAULT_VAE_SCALE_FACTOR = 8
 _F3_MAX_REFERENCE_AREA_SIDE = 4096
 
+# Pipeline-profiler targets. The mixin defaults already cover ``diffuse`` and
+# ``vae.encode``/``vae.decode``, but Flux3 encodes text through
+# ``text_encoder.encode`` (not ``forward``) and the distilled package denoises
+# through ``_diffuse_flow_map``; that method renames onto the shared
+# ``.diffuse`` metric inside the profiler. ``transformer.forward`` accumulates
+# the per-step DiT cost as its own detail stage.
+FLUX3_PIPELINE_PROFILER_TARGETS = [
+    "text_encoder.encode",
+    "vae.encode",
+    "vae.decode",
+    "diffuse",
+    "_diffuse_flow_map",
+    "transformer.forward",
+]
+
 
 def _flux3_transformer_config_kwargs(package_config: dict[str, Any] | None) -> dict[str, Any]:
     if not package_config:
@@ -499,7 +514,8 @@ class Flux3Pipeline(
         # Scheduler is rebuilt only when (num_inference_steps, flow_shift) changes.
         self._scheduler_key: tuple[int, float] | None = None
         self.setup_diffusion_pipeline_profiler(
-            enable_diffusion_pipeline_profiler=self.od_config.enable_diffusion_pipeline_profiler
+            profiler_targets=FLUX3_PIPELINE_PROFILER_TARGETS,
+            enable_diffusion_pipeline_profiler=self.od_config.enable_diffusion_pipeline_profiler,
         )
 
     def _flux3_lora_weights_mapper(self) -> Any | None:
@@ -1013,4 +1029,8 @@ class Flux3Pipeline(
             self.transformer.compile(dynamic=dynamic)
         else:
             self.transformer = regionally_compile(self.transformer, dynamic=dynamic)
+        # Both granities compile the blocks, where the per-block modulation-row
+        # gather fuses into its consumers. Clear the eager hoist so the block
+        # graphs keep receiving the compact table plus the row index.
+        self.transformer._hoist_joint_mod_gather = False
         self.text_encoder.setup_compile(dynamic=dynamic)

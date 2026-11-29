@@ -52,10 +52,55 @@ if TYPE_CHECKING:
 _FUSED_QK_NORM_ROPE_MIN_TOKENS = fused_qk_norm_rope_min_tokens(0)
 
 
-def _block_range(name: str):
-    # NVTX ranges inside block forwards only when eager: torch.compile cannot trace the
-    # range context manager, and a graph break inside it makes the whole block eager.
-    return contextlib.nullcontext() if torch.compiler.is_compiling() else torch.cuda.nvtx.range(name)
+def _probe_nvtx() -> bool:
+    """Probe once whether ``torch.cuda.nvtx`` works in this torch build.
+
+    Torch built without CUDA (e.g. the Ascend stack's CPU-only build) ships
+    stubs that raise ``NVTX functions not installed`` on every range enter,
+    which would crash the first decorated forward call on such a platform.
+    """
+    try:
+        # Probe torch.cuda.nvtx directly: _nvtx_range is not yet defined at the
+        # module-level call below, and consulting _HAS_NVTX here would recurse.
+        with torch.cuda.nvtx.range("flux3/nvtx-probe"):
+            return True
+    except RuntimeError:
+        # The stub's exact failure mode; nothing else is expected from a
+        # one-shot push/pop of an empty range.
+        return False
+
+
+_HAS_NVTX = _probe_nvtx()
+
+
+class _NullNvtxRange:
+    """Stateless no-op replacement usable as a context manager or decorator."""
+
+    def __call__(self, func):
+        return func
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+
+_NULL_NVTX_RANGE = _NullNvtxRange()
+
+
+def _nvtx_range(name: str):
+    # NVTX ranges inside block forwards only when eager: torch.compile cannot
+    # trace the range context manager, and a graph break inside it makes the
+    # whole block eager. Dynamo reliably inlines only nullcontext, so the
+    # compiled branch must not swap in a custom context object.
+    if torch.compiler.is_compiling():
+        return contextlib.nullcontext()
+    # Eager builds without NVTX (CPU-only torch on NPU) degrade to the no-op
+    # range, which doubles as the pass-through decorator for phase methods.
+    if not _HAS_NVTX:
+        return _NULL_NVTX_RANGE
+    return torch.cuda.nvtx.range(name)
 
 
 def _join_prefix(prefix: str, name: str) -> str:
@@ -531,7 +576,7 @@ class _ModeBlock(nn.Module):
 
         # Attention path
         q, k, v = self.kernel_adapter.qkv_qknorm_rope(self, prepared_input, pe)
-        with _block_range("flux3/attn"):
+        with _nvtx_range("flux3/attn"):
             attn_out = self.attn(q, k, v, None)
         attn_out = attn_out.flatten(2, 3).to(x.dtype)
         attn_out = self.kernel_adapter.attention_output(self, attn_out)
@@ -636,7 +681,7 @@ class _SingleStreamBlock(nn.Module):
 
         # Joint QKV + attention
         q, k, v = self.kernel_adapter.qkv_qknorm_rope(self, prepared_input, pe)
-        with _block_range("flux3/attn"):
+        with _nvtx_range("flux3/attn"):
             if kv_lens is None:
                 attn_out = self.attn(q, k, v, None)
             else:
@@ -652,10 +697,10 @@ class _SingleStreamBlock(nn.Module):
             uncond_half = B // 2
             attn_out[:uncond_half] = (1.0 - pag_strength) * attn_out[:uncond_half] + pag_strength * v_flat[:uncond_half]
 
-        with _block_range("flux3/attn_out"):
+        with _nvtx_range("flux3/attn_out"):
             attn_out = self.kernel_adapter.attention_output(self, attn_out)
 
-        with _block_range("flux3/mlps"):
+        with _nvtx_range("flux3/mlps"):
             mlp_out = self.kernel_adapter.mlp(self, prepared_input)
 
         return joint_states + mod_gate * (attn_out + mlp_out)
@@ -772,6 +817,13 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
         },
         has_separate_cfg=True,
     )
+
+    # Phase-2 joint modulation is a compact per-segment table plus a row index.
+    # Eager backends materialize the same full-width row gather in every block,
+    # so _phase2 hoists it to once per step; compiled backends (full or
+    # regional) fuse the per-block gather into its consumers, so the pipeline
+    # flips this to False in setup_compile() to keep the compact table.
+    _hoist_joint_mod_gather = True
 
     @staticmethod
     def _is_block(name: str, module: nn.Module) -> bool:
@@ -1131,7 +1183,7 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
             result["vec_by_mod"] = vec_by_mod
         return result
 
-    @torch.cuda.nvtx.range("flux3/embed_and_rope")
+    @_nvtx_range("flux3/embed_and_rope")
     def _embed_and_rope(
         self,
         ctx,
@@ -1193,7 +1245,7 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
 
         return content_by_mod, ctx_emb, vec_by_mod, vec_ctx, pe_by_mod, pe_ctx, mod_ctx
 
-    @torch.cuda.nvtx.range("flux3/phase1")
+    @_nvtx_range("flux3/phase1")
     def _phase1(
         self,
         content_by_mod,
@@ -1222,7 +1274,7 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
             early_txt_mod = self.early_stream_modulations["txt"](vec_ctx)
 
         for d in range(self.depth):
-            with torch.cuda.nvtx.range(f"flux3/phase1/block/{d}"):
+            with _nvtx_range(f"flux3/phase1/block/{d}"):
                 for kwarg_name, mod_key in dynamic_content.items():
                     content_by_mod[kwarg_name] = self.content_mode_blocks[mod_key][d](
                         content_by_mod[kwarg_name],
@@ -1234,7 +1286,7 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
 
         return content_by_mod, ctx_emb
 
-    @torch.cuda.nvtx.range("flux3/phase2")
+    @_nvtx_range("flux3/phase2")
     def _phase2(
         self,
         content_by_mod,
@@ -1302,7 +1354,7 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
             # Cache-DiT temporarily replaces this stack with a Pattern_0
             # two-stream wrapper, so retain its established call contract.
             for i, block in enumerate(self.single_blocks):
-                with torch.cuda.nvtx.range(f"flux3/phase2/block/{i}"):
+                with _nvtx_range(f"flux3/phase2/block/{i}"):
                     x_content, ctx_emb = block(
                         hidden_states=x_content,
                         encoder_hidden_states=ctx_emb,
@@ -1318,15 +1370,25 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
             # is joined once as well; each block still normalizes its updated
             # residual state independently.
             joint_states = torch.cat([x_content, ctx_emb], dim=1)
-            joint_mod = (
-                mod_table
-                if mod_index is not None
-                else tuple(torch.cat([mod_x[i], mod_ctx[i]], dim=1) for i in range(3))
-            )
+            if mod_index is not None and self._hoist_joint_mod_gather:
+                # Eager backends (Ascend NPU, enforce-eager CUDA) materialize
+                # ``m[:, mod_index]`` as a full-width copy inside every block,
+                # although the table and the index are identical across the
+                # loop. Hoist the gather out: one copy per step instead of one
+                # per block. setup_compile() clears the flag so compiled
+                # backends keep the compact table and fuse the gather.
+                joint_mod = tuple(m[:, mod_index] for m in mod_table)
+                mod_index = None
+            else:
+                joint_mod = (
+                    mod_table
+                    if mod_index is not None
+                    else tuple(torch.cat([mod_x[i], mod_ctx[i]], dim=1) for i in range(3))
+                )
             kv_lens = None if text_lens is None else tuple(x_content.shape[1] + n for n in text_lens)
             del ctx_emb, x_content
             for i, block in enumerate(self.single_blocks):
-                with torch.cuda.nvtx.range(f"flux3/phase2/block/{i}"):
+                with _nvtx_range(f"flux3/phase2/block/{i}"):
                     joint_states, _ = block(
                         hidden_states=joint_states,
                         encoder_hidden_states=None,
@@ -1344,7 +1406,7 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
 
         return x_content, ctx_emb, T_by_mod
 
-    @torch.cuda.nvtx.range("flux3/phase3")
+    @_nvtx_range("flux3/phase3")
     def _phase3(self, x_content, ctx_emb, vec_by_mod, vec_ctx, pe_by_mod, pe_ctx, active_kwargs, t_by_mod):
         content_by_mod: dict[str, Tensor] = {}
         offset = 0
@@ -1360,7 +1422,7 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
         late_txt_mod = self.late_stream_modulations["txt"](vec_ctx)
 
         for d in range(self.depth_late_blocks):
-            with torch.cuda.nvtx.range(f"flux3/phase3/block/{d}"):
+            with _nvtx_range(f"flux3/phase3/block/{d}"):
                 for kwarg_name in active_kwargs:
                     mod_key = self._SEQUENCE_MAP[kwarg_name]
                     content_by_mod[kwarg_name] = self.late_content_mode_blocks[mod_key][d](

@@ -25,7 +25,14 @@ def _sync_if_useful() -> None:
 
 def profiler(name: str, func: Callable, instance: Any) -> Callable:
     """Timing a function execution."""
-    metric_name = f"{name.rsplit('.', 1)[0]}.diffuse" if name.endswith(".denoise_step") else name
+    # `denoise_step` (per-step helpers) and Flux3's `_diffuse_flow_map`
+    # (distilled denoise loop) rename onto the shared `.diffuse` metric so
+    # `extract_diffusion_denoise_ms` sees one whole-loop denoise stage,
+    # whichever entry point the request took.
+    if name.endswith(".denoise_step") or name.endswith("._diffuse_flow_map"):
+        metric_name = f"{name.rsplit('.', 1)[0]}.diffuse"
+    else:
+        metric_name = name
 
     @functools.wraps(func)
     def wrapper(*args, **kwargs) -> Any:

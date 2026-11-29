@@ -3,10 +3,14 @@
 """Online-serving L2/L3 smoke tests for Flux3 image generation modes.
 
 L2 (test-ready.yml):
-  test_t2i_001  — core_model + advanced_model, L4  (cheap image baseline)
+  test_t2i_001  — core_model + advanced_model, CUDA L4  (cheap image baseline)
 
 L3 (test-merge.yml):
-  test_i2i_001       — advanced_model, L4
+  test_i2i_001       — advanced_model, CUDA L4
+
+The npu A3 marks attach a manual smoke lane: a single 910C die of a
+dual-die Atlas A3 card runs both cases with FLUX3_MODEL_PATH set. There is
+no NPU CI job until a runner can fetch the license-gated checkpoint.
 
 All tests skip when FLUX3_MODEL_PATH is unset.
 """
@@ -39,7 +43,9 @@ IMAGE_SHAPE = {
     "seed": 42,
 }
 
-L4_MARKS = hardware_marks(res={"cuda": "L4"}, num_cards=1)
+# One 512x512 2-step server case shared by CUDA L4 CI lanes and manual
+# Ascend A3 (single 910C die) smoke runs.
+SINGLE_CARD_MARKS = hardware_marks(res={"cuda": "L4", "npu": "A3"}, num_cards=1)
 
 
 def _server_cases(marks):
@@ -59,7 +65,7 @@ def _server_cases(marks):
 @pytest.mark.core_model
 @pytest.mark.advanced_model
 @pytest.mark.diffusion
-@pytest.mark.parametrize("omni_server", _server_cases(L4_MARKS), indirect=True)
+@pytest.mark.parametrize("omni_server", _server_cases(SINGLE_CARD_MARKS), indirect=True)
 def test_t2i_001(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     """T2I baseline smoke — L4, cheap, catches pipeline/registry regressions."""
     responses = openai_client.send_images_generations_http_request(
@@ -89,7 +95,7 @@ def test_t2i_001(omni_server: OmniServer, openai_client: OpenAIClientHandler) ->
 @pytest.mark.skipif(not MODEL, reason="Set FLUX3_MODEL_PATH to run.")
 @pytest.mark.advanced_model
 @pytest.mark.diffusion
-@pytest.mark.parametrize("omni_server", _server_cases(L4_MARKS), indirect=True)
+@pytest.mark.parametrize("omni_server", _server_cases(SINGLE_CARD_MARKS), indirect=True)
 def test_i2i_001(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     """Image-to-image smoke via chat completions."""
     image_b64 = generate_synthetic_image(512, 512, seed=0)["base64"]

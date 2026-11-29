@@ -62,14 +62,14 @@ def _cond_image():
 
 # ── image-output modes ──────────────────────────────────────────────────────
 @_core_model
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "npu": "A3"}, num_cards=1)
 def test_flux3_t2i(omni_runner_handler: OmniRunnerHandler):
     omni_runner_handler.send_diffusion_request(
         {"model": MODEL, "prompt": PROMPT, "sampling_params": _sampling(512, 512)}
     )
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "npu": "A3"}, num_cards=1)
 def test_flux3_i2i(omni_runner_handler: OmniRunnerHandler):
     omni_runner_handler.send_diffusion_request(
         {

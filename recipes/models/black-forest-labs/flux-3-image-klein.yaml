@@ -4,13 +4,14 @@ meta:
   provider: "Black Forest Labs"
   description: "5.6B distilled image transformer for text-to-image and image editing, served via vLLM-Omni with a Qwen3-VL-4B text encoder"
   date_added: 2026-10-15
-  date_updated: 2026-10-15
+  date_updated: 2026-11-30
   tasks:
     - omni
-  performance_headline: "1024x1024 in ~2s on a single GB200 (16-step distilled schedule)"
+  performance_headline: "1024x1024 in ~2s on a single GB200 (16-step distilled schedule); ~5.9s on a single die of an Ascend A3 card (910C, 64GB)"
   related_recipes: []
   hardware:
     gb200: verified
+    ascend_910c: verified
 
 model:
   model_id: "black-forest-labs/flux-3-image-klein"
@@ -47,6 +48,7 @@ variants:
       - b300
       - gb300
       - rtx_pro_6000
+      - ascend_910c
   fp8r:
     label: "FP8R"
     precision: fp8
@@ -83,6 +85,11 @@ variants:
 compatible_strategies: []
 
 hardware_overrides: {}
+
+hardware_notes:
+  ascend_910c:
+    title: "Atlas A3 card, single die"
+    body: "Verified on one 910C die (64GB HBM) of a dual-die Atlas A3 card: bf16, default graph mode, T2I 1024x1024 in ~5.9s (16-step), I2I ~16s with reference VAE encode, ~20GiB peak HBM; --enforce-eager gives bitwise-identical output. Endpoints and sampling defaults are the same as CUDA."
 
 strategy_overrides: {}
 
@@ -234,6 +241,30 @@ guide: |
     --prompt "restyle as a watercolor painting with soft pastel tones" \
     --seed 7
   ```
+
+  ## Ascend NPU
+
+  The BF16 root package also runs on Ascend NPUs (verified on a single die of
+  an Atlas A3 card — `npu-smi info -l` reports one physical NPU with
+  `Chip Count: 2`, each die an Ascend 910C with 64GB HBM; the run pinned one
+  die via `ASCEND_RT_VISIBLE_DEVICES=0`, matching the A3 die/card distinction
+  the test SKUs use). There is no NPU day-0 Docker image: install the Ascend
+  stack (CANN + torch_npu + vllm-ascend + MindIE-SD, then vLLM-Omni from
+  source) and launch the same server command — the NPU platform is
+  auto-detected and the MindIE-SD FlashAttention diffusion backend is chosen
+  automatically:
+
+  ```bash
+  vllm serve /path/to/flux-3-image-klein --omni --served-model-name flux-3-image-klein --port 8099
+  ```
+
+  Verified on 2026-11-30 (single 910C die of an A3 card, 64GB, bf16, default
+  graph mode): T2I 1024x1024 in ~5.9s (16-step) and I2I in ~16s including the
+  reference VAE encode; engine startup ~2.5min; ~20GiB peak HBM.
+  `--enforce-eager` works too, with bitwise-identical output. The fp8r /
+  nvfp4 variants are NVIDIA-only. Text-encoder `torch.compile` is skipped
+  automatically on NPU (no torch inductor), and the startup log's two benign
+  `Error parsing config` lines appear on NPU as well.
 
   ## Prompt upsampling (optional)
 
